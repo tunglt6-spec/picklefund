@@ -58,7 +58,11 @@ export class ExecutiveReportController {
     @Query('fundPeriodId') fundPeriodId?: string,
   ) {
     if (!fundPeriodId) throw new BadRequestException('Thiếu fundPeriodId');
-    return ok(await this.report.aiSummary(user.clubId ?? '', fundPeriodId));
+    return ok(
+      await this.report.aiSummary(user.clubId ?? '', fundPeriodId, undefined, {
+        dropSessionClaims: true,
+      }),
+    );
   }
 
   @Get('executive-report/pdf')

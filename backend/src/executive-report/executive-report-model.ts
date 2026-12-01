@@ -8,6 +8,7 @@ import {
   vnd,
   vndCompact,
 } from './export-tokens';
+import { LABELS } from './report-session-guard';
 
 /**
  * View-model DÙNG CHUNG cho bản Chrome (executive-report-html.ts) và fallback jsPDF
@@ -148,7 +149,8 @@ export function buildExecModel(
     kpis: [
       { l: 'Thành viên', v: `${s.activeMembers}/${s.totalMembers}`, s: 'đang hoạt động', tone: 'brand' },
       { l: 'Tỷ lệ tham gia', v: `${s.participationRate}%`, s: 'điểm danh / sĩ số', tone: 'info' },
-      { l: 'Buổi chơi', v: String(s.completedSessions), s: `${s.cancelledSessions} hủy`, tone: 'brand' },
+      // Nhãn rõ nghĩa: "Buổi đã hoàn thành" = hoàn thành/tổng (không dùng tổng số để diễn đạt số buổi đã hoàn thành).
+      { l: LABELS.completedOfTotal, v: `${s.completedSessions}/${s.totalSessions}`, s: `trong kỳ · ${s.cancelledSessions} hủy`, tone: 'brand' },
       { l: 'Giải / Minigame', v: String(s.tournamentsCount), s: 'trong kỳ', tone: 'warn' },
       { l: 'Tổng thu', v: vnd(fin.totalIncome), s: '', tone: 'pos' },
       { l: 'Tổng chi', v: vnd(fin.totalExpense), s: '', tone: 'neg' },
@@ -202,8 +204,8 @@ export function buildExecModel(
     },
     activity: {
       kpis: [
-        { l: 'Tổng buổi', v: String(act.totalSessions), tone: 'brand' },
-        { l: 'Hoàn thành', v: String(act.completed), tone: 'pos' },
+        { l: LABELS.total, v: String(act.totalSessions), tone: 'brand' },
+        { l: LABELS.completed, v: String(act.completed), tone: 'pos' },
         { l: 'Bị hủy', v: String(act.cancelled), tone: Number(act.cancelled) > 0 ? 'neg' : 'ink' },
         { l: 'TB người / buổi', v: String(act.avgPresentPerSession), tone: 'info' },
       ],

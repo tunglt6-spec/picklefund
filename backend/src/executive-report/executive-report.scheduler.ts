@@ -27,10 +27,19 @@ export class ExecutiveReportScheduler {
     );
     for (const clubId of ids) {
       try {
+        const previous = (await this.report.getAutoEmailConfig(clubId)).lastSent;
         // Claim tháng TRƯỚC khi gửi (chống trùng khi cron fire lại / đa-instance).
         const claimed = await this.report.claimMonthlySend(clubId, month);
         if (!claimed) continue;
         const r = await this.report.sendMonthlyReportEmail(clubId);
+        if (r.blocked) {
+          // Báo cáo bị cổng kiểm tra chặn: KHÔNG đánh dấu đã gửi — trả mốc cũ để lần chạy sau (sau khi sửa) gửi được.
+          await this.report.releaseMonthlyClaim(clubId, month, previous);
+          this.logger.error(
+            `[ExecReport] CLB ${clubId}: BÁO CÁO BỊ CHẶN (reportId=${'reportId' in r ? r.reportId : '?'}) — không gửi, không đánh dấu đã gửi`,
+          );
+          continue;
+        }
         this.logger.log(
           `[ExecReport] CLB ${clubId}: gửi ${r.sent} email (SMTP ${r.smtpReady ? 'ON' : 'OFF'})`,
         );

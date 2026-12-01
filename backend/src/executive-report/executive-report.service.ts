@@ -1,4 +1,4 @@
-import { Injectable, NotFoundException } from '@nestjs/common';
+import { Injectable, Logger, NotFoundException } from '@nestjs/common';
 import { PrismaService } from '../prisma/prisma.service';
 import { FundPeriodsService } from '../fund-periods/fund-periods.service';
 import { ScoringService } from '../scoring/scoring.service';
@@ -16,6 +16,14 @@ import {
   docCode,
   footerLeftText,
 } from './export-tokens';
+import {
+  LABELS,
+  ReportBlockedError,
+  assertReportSendable,
+  figuresFromReport,
+  sessionSentence,
+} from './report-session-guard';
+import { randomUUID } from 'crypto';
 import { readFileSync, existsSync } from 'fs';
 import { join, resolve, sep } from 'path';
 
@@ -30,8 +38,12 @@ import { join, resolve, sep } from 'path';
  * Tài chính tái dùng FundPeriodsService (carry-forward chuẩn). Điểm hạnh kiểm tái dùng
  * ScoringService. Các phần khác (thành viên/hoạt động/giải/AI/thông báo) query trực tiếp.
  */
+/** Có phát biểu "N buổi" / "A/B buổi" trong văn bản AI tự do → không được dùng. */
+const SESSION_COUNT_RE = /\d+\s*(?:\/\s*\d+\s*)?buổi/i;
+
 @Injectable()
 export class ExecutiveReportService {
+  private readonly logger = new Logger(ExecutiveReportService.name);
   constructor(
     private readonly prisma: PrismaService,
     private readonly fundPeriods: FundPeriodsService,
@@ -488,6 +500,7 @@ export class ExecutiveReportService {
     clubId: string,
     fundPeriodId: string,
     precomputed?: Awaited<ReturnType<ExecutiveReportService['generate']>>,
+    opts: { dropSessionClaims?: boolean } = {},
   ) {
     const r = precomputed ?? (await this.generate(clubId, fundPeriodId));
     const s = r.summary;
@@ -500,7 +513,6 @@ export class ExecutiveReportService {
       `Kỳ: ${r.meta.periodName}`,
       `Điểm sức khỏe CLB: ${s.clubHealthScore}/100`,
       `Thành viên: ${s.activeMembers}/${s.totalMembers} hoạt động; tỷ lệ tham gia ${s.participationRate}%`,
-      `Buổi chơi: ${s.totalSessions} (hoàn thành ${s.completedSessions}, hủy ${s.cancelledSessions})`,
       `Giải/minigame: ${s.tournamentsCount}`,
       `Tài chính: thu ${money(fin.totalIncome)}, chi ${money(fin.totalExpense)}, cân đối ${money(fin.balance)}, tổng tài sản ${money(fin.clubAssets)}`,
       fin.compare
@@ -518,14 +530,28 @@ export class ExecutiveReportService {
 3) 1–2 rủi ro cần lưu ý.
 4) 2–3 khuyến nghị ưu tiên cho kỳ tới.
 Tối đa ~180 từ. Không dùng markdown heading, chỉ đoạn văn + gạch đầu dòng ngắn.
+TUYỆT ĐỐI KHÔNG nêu số lượng buổi chơi (tổng số buổi, số buổi đã hoàn thành, số buổi hủy) dưới bất kỳ dạng nào — số buổi do hệ thống tự điền.
 
 SỐ LIỆU:
 ${facts}`;
 
     const fallback = this.ruleBasedSummary(r);
-    const { text, byAi } = await this.maika
+    const composed = await this.maika
       .composeText(prompt, fallback)
       .catch(() => ({ text: fallback, byAi: false }));
+    // Văn bản tự do do AI sinh KHÔNG được mang phát biểu định lượng về số buổi (vd "đã tổ chức 13 buổi"). Số buổi chỉ xuất hiện
+    // qua câu mẫu cố định do hệ thống chèn. Luồng GỬI không tự sửa đoạn AI: nếu AI vẫn nêu số buổi, cổng kiểm tra sẽ CHẶN gửi.
+    // Luồng HIỂN THỊ (web/PDF tải về, dropSessionClaims) thì bỏ đoạn AI có phát biểu đó và dùng bản rule-based.
+    let text = composed.text;
+    let byAi = composed.byAi;
+    if (byAi && opts.dropSessionClaims && SESSION_COUNT_RE.test(text)) {
+      text = fallback;
+      byAi = false;
+    } else if (byAi) {
+      const { figures } = figuresFromReport(r);
+      if (figures) text = `${text.trim()}
+• ${sessionSentence(figures)}`;
+    }
     return {
       periodName: r.meta.periodName,
       clubHealthScore: s.clubHealthScore,
@@ -546,10 +572,12 @@ ${facts}`;
           : s.clubHealthScore >= 50
             ? 'cần cải thiện'
             : 'đáng lo';
+    const { figures } = figuresFromReport(r);
+    const sessionLine = figures ? `${sessionSentence(figures)} ` : ''; // số liệu không hợp lệ → không nêu số buổi (cổng gửi sẽ chặn)
     const lines = [
       `CLB ${r.meta.clubName} kỳ ${r.meta.periodName} đang ở mức ${grade} (sức khỏe ${s.clubHealthScore}/100).`,
       `• Tài chính: thu ${new Intl.NumberFormat('vi-VN').format(r.finance.totalIncome)}đ, chi ${new Intl.NumberFormat('vi-VN').format(r.finance.totalExpense)}đ, tổng tài sản ${new Intl.NumberFormat('vi-VN').format(r.finance.clubAssets)}đ.`,
-      `• Hoạt động: ${s.completedSessions} buổi hoàn thành, tham gia ${s.participationRate}%; ${s.tournamentsCount} giải/minigame.`,
+      `• Hoạt động: ${sessionLine}tham gia ${s.participationRate}%; ${s.tournamentsCount} giải/minigame.`,
       `• Phong cách: ${r.dna.archetype}.`,
     ];
     if (r.alerts.length)
@@ -1231,6 +1259,7 @@ ${facts}`;
     if (!period)
       return {
         sent: 0,
+        blocked: false as const,
         reason: 'no_period',
         smtpReady: this.email.isEnabled,
         recipients: [] as string[],
@@ -1253,6 +1282,48 @@ ${facts}`;
         attachments = [{ filename: this.pdfFileName(report), content: pdf }];
     } catch {
       attachments = undefined; // sinh PDF lỗi → gửi email không kèm file
+    }
+
+    // CỔNG CHẶN số buổi chơi: kiểm tra ĐÚNG bản sắp gửi (HTML email + PDF cuối cùng) với bộ số chuẩn. Sai/không xác minh
+    // được → KHÔNG gọi bên gửi, không ghi mốc "đã gửi", trả kết quả blocked kèm lỗi có cấu trúc.
+    const reportId = randomUUID();
+    try {
+      assertReportSendable(
+        { report, emailHtml: html, pdf: attachments?.[0]?.content ?? null },
+        {
+          clubId,
+          clubName: report.meta.clubName,
+          periodId: period.id,
+          periodName: report.meta.periodName,
+          reportId,
+        },
+      );
+    } catch (e) {
+      const blocked =
+        e instanceof ReportBlockedError
+          ? e
+          : new ReportBlockedError(
+              [
+                {
+                  where: 'verifier',
+                  field: 'guard_error',
+                  expected: 'kiểm tra chạy được',
+                  actual: null,
+                  detail: e instanceof Error ? e.message : String(e),
+                },
+              ],
+              { clubId, periodId: period.id, reportId },
+            );
+      this.logger.error(JSON.stringify(blocked.toLog()));
+      return {
+        sent: 0,
+        blocked: true as const,
+        reportId,
+        violations: blocked.violations,
+        smtpReady: this.email.isEnabled,
+        recipients: targets.map((r) => r.email),
+        periodName: report.meta.periodName,
+      };
     }
 
     let sent = 0;
@@ -1279,6 +1350,7 @@ ${facts}`;
     }
     return {
       sent,
+      blocked: false as const,
       smtpReady: this.email.isEnabled,
       recipients: targets.map((r) => r.email),
       skippedPlaceholders: (await this.recipients(clubId)).filter(
@@ -1432,7 +1504,9 @@ ${facts}`;
   /** Cho endpoint web: trả PDF + tên file. */
   async pdfForDownload(clubId: string, fundPeriodId: string) {
     const report = await this.generate(clubId, fundPeriodId);
-    const ai = await this.aiSummary(clubId, fundPeriodId, report);
+    const ai = await this.aiSummary(clubId, fundPeriodId, report, {
+      dropSessionClaims: true,
+    });
     const buffer = await this.buildReportPdf(
       clubId,
       fundPeriodId,
@@ -1479,6 +1553,19 @@ ${facts}`;
     return true;
   }
 
+  /**
+   * Hoàn tác "claim" tháng khi báo cáo bị chặn/gửi lỗi: bỏ mốc đã gửi để CLB được gửi lại SAU KHI bản mới qua kiểm tra.
+   * Chỉ hoàn tác khi mốc hiện tại đúng bằng tháng vừa claim (không đè mốc do lần chạy khác ghi).
+   */
+  async releaseMonthlyClaim(clubId: string, month: string, previous: string | null): Promise<void> {
+    const club = await this.prisma.club.findUnique({ where: { id: clubId }, select: { settings: true } });
+    const s = (club?.settings as Record<string, unknown>) ?? {};
+    if (s.autoMonthlyReportLastSent !== month) return;
+    if (previous == null) delete s.autoMonthlyReportLastSent;
+    else s.autoMonthlyReportLastSent = previous;
+    await this.prisma.club.update({ where: { id: clubId }, data: { settings: s as any } });
+  }
+
   /** HTML email digest (inline style — client email không đọc CSS ngoài). */
   private buildEmailHtml(
     r: Awaited<ReturnType<ExecutiveReportService['generate']>>,
@@ -1517,7 +1604,7 @@ ${facts}`;
       <div style="font-size:12px;color:#888;margin-top:4px;">Điểm sức khỏe CLB / 100</div>
     </div>
     <table style="width:100%;border-collapse:collapse;font-size:13px;margin-bottom:16px;">
-      <tr>${kpi('Thành viên', `${s.activeMembers}/${s.totalMembers}`)}${kpi('Tham gia', `${s.participationRate}%`)}${kpi('Buổi chơi', String(s.completedSessions))}</tr>
+      <tr>${kpi('Thành viên', `${s.activeMembers}/${s.totalMembers}`)}${kpi('Tham gia', `${s.participationRate}%`)}${kpi(LABELS.total, String(s.totalSessions))}${kpi(LABELS.completed, String(s.completedSessions))}</tr>
       <tr>${kpi('Tổng thu', money(r.finance.totalIncome))}${kpi('Tổng chi', money(r.finance.totalExpense))}${kpi('Tổng tài sản', money(r.finance.clubAssets))}</tr>
     </table>
     <div style="background:#f6f5ff;border-radius:10px;padding:14px 16px;margin-bottom:14px;">
