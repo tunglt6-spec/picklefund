@@ -577,7 +577,7 @@ ${facts}`;
     const lines = [
       `CLB ${r.meta.clubName} kỳ ${r.meta.periodName} đang ở mức ${grade} (sức khỏe ${s.clubHealthScore}/100).`,
       `• Tài chính: thu ${new Intl.NumberFormat('vi-VN').format(r.finance.totalIncome)}đ, chi ${new Intl.NumberFormat('vi-VN').format(r.finance.totalExpense)}đ, tổng tài sản ${new Intl.NumberFormat('vi-VN').format(r.finance.clubAssets)}đ.`,
-      `• Hoạt động: ${sessionLine}tham gia ${s.participationRate}%; ${s.tournamentsCount} giải/minigame.`,
+      `• Hoạt động: ${sessionLine}Tham gia ${s.participationRate}%; ${s.tournamentsCount} giải/minigame.`,
       `• Phong cách: ${r.dna.archetype}.`,
     ];
     if (r.alerts.length)
